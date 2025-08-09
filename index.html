@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Acuario interactivo</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, "Noto Sans", sans-serif; background:#0b1422; color:#e9f1fb; }
+  header { display:flex; gap:12px; align-items:center; justify-content:space-between; padding:12px 14px; background:#0e2036; border-bottom:1px solid #16314a; position:sticky; top:0; z-index:10; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  .btn { padding:10px 14px; border:0; border-radius:10px; cursor:pointer; background:#1e90ff; color:#fff; font-weight:600; }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
+  input[type=file].btn { background:#1b5bb8; }
+  main { display:grid; grid-template-columns:360px 1fr; gap:14px; padding:14px; }
+  @media (max-width:900px){ main{ grid-template-columns:1fr; } }
+  .card { background:#0f1c2b; border:1px solid #1f3b57; border-radius:12px; padding:12px; }
+  h3 { margin:4px 0 8px; }
+  /* Tablero para ver transparencia */
+  #previewBox { display:grid; place-items:center; aspect-ratio:4/3; border:1px dashed #284764; border-radius:10px; overflow:hidden;
+    background:
+      linear-gradient(45deg, #0a1624 25%, transparent 25%) 0 0/24px 24px,
+      linear-gradient(45deg, transparent 75%, #0a1624 75%) 0 0/24px 24px,
+      linear-gradient(45deg, transparent 75%, #0a1624 75%) 12px 12px/24px 24px,
+      linear-gradient(45deg, #0a1624 25%, transparent 25%) 12px 12px/24px 24px,
+      #091320;
+  }
+  #previewImg { max-width:100%; max-height:100%; image-rendering:auto; }
+  #aquarium { min-height:420px; border-radius:12px; overflow:hidden; background:#081221; }
+  #status { margin-top:8px; padding:8px 10px; border-radius:8px; font-size:14px; display:none; }
+  .ok { background:#0d3a29; border:1px solid #1faa7a; color:#bdf3de; }
+  .err { background:#3a0d16; border:1px solid #c24a5a; color:#ffd3da; }
+
+  /* Toast */
+  #toast { position:fixed; right:16px; top:16px; display:none; padding:10px 14px; border-radius:10px; font-weight:600; box-shadow:0 6px 30px rgba(0,0,0,.3); z-index:50; }
+  #toast.ok { background:#1faa7a; color:#06281e; }
+  #toast.err { background:#e85b6a; color:#30080c; }
+</style>
+</head>
+<body>
+  <header>
+    <strong>🐠 Acuario</strong>
+    <div class="row">
+      <input id="file" type="file" accept="image/*" capture="environment" class="btn" />
+      <button id="processBtn" class="btn">Procesar foto</button>
+      <button id="addBtn" class="btn" disabled>Añadir pez</button>
+      <button id="clearBtn" class="btn">Vaciar</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h3>Paso 1 · Foto → Vista previa</h3>
+      <div id="previewBox"><span style="opacity:.7">Aún sin imagen</span></div>
+      <div id="status"></div>
+    </section>
+
+    <section class="card">
+      <h3>Paso 2 · Pecera</h3>
+      <div id="aquarium"></div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+
+  <!-- p5.js para la pecera -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+  <!-- OpenCV.js para recorte automático -->
+  <script async src="https://docs.opencv.org/4.x/opencv.js"
+          onload="cv.onRuntimeInitialized=()=>window.cvReady=true;"></script>
+
+<script>
+/* ======== Estado y helpers ======== */
+let cvReady=false, fishes=[], width=0, height=0, p5imgCache=new Map();
+const $ = s => document.querySelector(s);
+const file = $('#file'), processBtn = $('#processBtn'), addBtn = $('#addBtn'), clearBtn = $('#clearBtn');
+const previewBox = $('#previewBox'), statusBox = $('#status'), toast = $('#toast');
+
+let lastProcessed = null; // { dataUrl, coverage, nonZero }
+
+function showMsg(text, kind=null){
+  statusBox.style.display='block';
+  statusBox.className = '';
+  if(kind) statusBox.classList.add(kind);
+  statusBox.textContent = text;
+}
+function showToast(text, kind='ok', ms=1500){
+  toast.textContent = text;
+  toast.className = ''; toast.classList.add(kind);
+  toast.style.display='block';
+  setTimeout(()=> toast.style.display='none', ms);
+}
+function waitForCV(){ return new Promise(res=>{ const tick=()=>window.cvReady?res():requestAnimationFrame(tick); tick(); }); }
+function loadImageEl(url){ return new Promise((res,rej)=>{ const i=new Image(); i.onload=()=>res(i); i.onerror=rej; i.crossOrigin='anonymous'; i.src=url; }); }
+function setPreview(dataUrl){
+  previewBox.innerHTML = '';
+  if(!dataUrl){ previewBox.innerHTML = '<span style="opacity:.7">Aún sin imagen</span>'; return; }
+  const img = new Image(); img.id='previewImg'; img.onload = () => previewBox.appendChild(img); img.src = dataUrl;
+}
+
+/* ======== Botones ======== */
+processBtn.onclick = async () => {
+  const f = file.files?.[0];
+  if(!f){ showMsg('Subí o sacá una foto primero.', 'err'); showToast('Falta la foto', 'err'); return; }
+  showMsg('Procesando…');
+
+  try{
+    const url = URL.createObjectURL(f);
+    const img = await loadImageEl(url);
+    await waitForCV();
+    const result = cutFishAuto(img); // { dataUrl, coverage, nonZero }
+    URL.revokeObjectURL(url);
+
+    if(!result || !result.dataUrl || result.dataUrl.length < 50) throw new Error('PNG vacío');
+
+    // Validación más permisiva: 0.1% o 1500 píxeles
+    if (result.coverage < 0.001 && result.nonZero < 1500) {
+      lastProcessed = null; setPreview(null);
+      showMsg('No se detectó el pez (muy poco contenido). Acercá la cámara o usá más zoom.', 'err');
+      showToast('No se detectó el pez', 'err'); 
+      return;
+    }
+
+    lastProcessed = result;
+    setPreview(result.dataUrl);
+    addBtn.disabled = false;
+    showMsg('¡Listo! Vista previa generada. Ahora presioná “Añadir pez”.', 'ok');
+    showToast('Vista previa OK', 'ok');
+  }catch(e){
+    console.error(e);
+    addBtn.disabled = true;
+    lastProcessed = null;
+    setPreview(null);
+    showMsg('Hubo un problema procesando la foto. Usá fondo blanco y contorno negro grueso.', 'err');
+    showToast('Error al procesar', 'err');
+  }
+};
+
+addBtn.onclick = () => {
+  if(!lastProcessed){ showMsg('Primero generá la vista previa.', 'err'); showToast('Primero procesá la foto', 'err'); return; }
+  addFish(lastProcessed.dataUrl);  // <-- centro + auto-escala
+  showMsg('🐟 Pez añadido a la pecera.', 'ok');
+  showToast('Pez añadido', 'ok');
+  addBtn.disabled = true;
+  lastProcessed = null;
+  setPreview(null);
+  file.value = '';
+};
+
+clearBtn.onclick = () => { fishes=[]; showMsg('Pecera vaciada.', 'ok'); showToast('Pecera vaciada', 'ok'); };
+
+/* ======== Recorte AUTOMÁTICO con ΔE (Lab) + OTSU fallback ======== */
+function cutFishAuto(imgEl){
+  const maxW=1600, s=Math.min(1,maxW/imgEl.naturalWidth);
+  const W=Math.round(imgEl.naturalWidth*s), H=Math.round(imgEl.naturalHeight*s);
+
+  // canvas -> OpenCV Mat
+  const c=document.createElement('canvas'); c.width=W; c.height=H;
+  const ctx=c.getContext('2d',{willReadFrequently:true}); ctx.drawImage(imgEl,0,0,W,H);
+  let src=cv.imread(c);                 // RGBA
+  let bgr=new cv.Mat(); cv.cvtColor(src,bgr,cv.COLOR_RGBA2BGR);
+
+  // 1) Color de fondo (promedio de esquinas) en Lab
+  const k=Math.max(10, Math.round(Math.min(W,H)*0.04));
+  const corners=[ new cv.Rect(0,0,k,k), new cv.Rect(W-k,0,k,k), new cv.Rect(0,H-k,k,k), new cv.Rect(W-k,H-k,k,k) ];
+  const samples=[];
+  for(const r of corners){
+    const roi=bgr.roi(r); const labR=new cv.Mat(); cv.cvtColor(roi,labR,cv.COLOR_BGR2Lab);
+    const mean=cv.mean(labR); samples.push(mean); roi.delete(); labR.delete();
+  }
+  const bgLab=[ (samples[0][0]+samples[1][0]+samples[2][0]+samples[3][0])/4,
+                (samples[0][1]+samples[1][1]+samples[2][1]+samples[3][1])/4,
+                (samples[0][2]+samples[1][2]+samples[2][2]+samples[3][2])/4 ];
+
+  // 2) ΔE respecto al fondo (CIE76)
+  const labAll=new cv.Mat(); cv.cvtColor(bgr,labAll,cv.COLOR_BGR2Lab);
+  let planes=new cv.MatVector(); cv.split(labAll,planes);
+  let L=planes.get(0), A=planes.get(1), B=planes.get(2);
+
+  let dL=new cv.Mat(), dA=new cv.Mat(), dB=new cv.Mat();
+  cv.absdiff(L, new cv.Mat(L.rows, L.cols, L.type(), new cv.Scalar(bgLab[0])), dL);
+  cv.absdiff(A, new cv.Mat(A.rows, A.cols, A.type(), new cv.Scalar(bgLab[1])), dA);
+  cv.absdiff(B, new cv.Mat(B.rows, B.cols, B.type(), new cv.Scalar(bgLab[2])), dB);
+
+  let dL2=new cv.Mat(); cv.multiply(dL,dL,dL2);
+  let dA2=new cv.Mat(); cv.multiply(dA,dA,dA2);
+  let dB2=new cv.Mat(); cv.multiply(dB,dB,dB2);
+  let sum=new cv.Mat(); cv.add(dL2,dA2,sum); cv.add(sum,dB2,sum);
+
+  // Umbral ΔE más permisivo: 28^2
+  let maskDe=new cv.Mat(); cv.threshold(sum, maskDe, 28*28, 255, cv.THRESH_BINARY);
+  maskDe.convertTo(maskDe, cv.CV_8U);
+
+  // Fallback: binarización OTSU en gris (inv), útil si hay sombras
+  const gray=new cv.Mat(); cv.cvtColor(bgr,gray,cv.COLOR_BGR2GRAY);
+  const bin=new cv.Mat(); cv.threshold(gray,bin,0,255,cv.THRESH_BINARY_INV+cv.THRESH_OTSU);
+
+  // Combinar: ΔE OR OTSU
+  const mask=new cv.Mat(); cv.bitwise_or(maskDe, bin, mask);
+
+  // Limpieza morfológica
+  const kernel=cv.getStructuringElement(cv.MORPH_ELLIPSE,new cv.Size(7,7));
+  cv.morphologyEx(mask, mask, cv.MORPH_OPEN, kernel);
+  cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, kernel);
+
+  // Componente más grande
+  let contours=new cv.MatVector(), hier=new cv.Mat();
+  cv.findContours(mask, contours, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+  let best=-1, bestArea=0;
+  for(let i=0;i<contours.size();i++){
+    const a=cv.contourArea(contours.get(i), false);
+    if(a>bestArea){ bestArea=a; best=i; }
+  }
+  let mask2=cv.Mat.zeros(mask.rows, mask.cols, cv.CV_8U);
+  if(best!==-1){
+    const v=new cv.MatVector(); v.push_back(contours.get(best));
+    cv.drawContours(mask2, v, 0, new cv.Scalar(255), -1);
+    v.delete();
+  } else {
+    mask2 = mask.clone();
+  }
+
+  // Métricas para validar
+  const nonZero = cv.countNonZero(mask2);
+  const coverage = nonZero / (W * H);  // 0..1
+
+  // Componer con alfa y exportar PNG
+  let rgba=new cv.Mat(); cv.cvtColor(bgr, rgba, cv.COLOR_BGR2RGBA);
+  let ch=new cv.MatVector(); cv.split(rgba,ch);
+  ch.set(3, mask2); // canal A = máscara
+  let out=new cv.Mat(); cv.merge(ch, out);
+
+  const outC=document.createElement('canvas'); outC.width=W; outC.height=H; cv.imshow(outC, out);
+  const dataUrl = outC.toDataURL('image/png');
+
+  // Limpieza
+  [src,bgr,labAll,L,A,B,dL,dA,dB,dL2,dA2,dB2,sum,maskDe,gray,bin,mask,kernel,contours,hier,mask2,rgba,out].forEach(m=>m?.delete?.());
+  for(let i=0;i<planes.size();i++) planes.get(i).delete(); planes.delete();
+  for(let i=0;i<ch.size();i++) ch.get(i).delete(); ch.delete();
+
+  return { dataUrl, coverage, nonZero };
+}
+
+/* ======== Pecera (p5) ======== */
+function addFish(url){
+  fishes.push({
+    url, img:null,
+    // aparece en el centro (para no perderlo)
+    x: width/2, y: height/2,
+    vx: (Math.random()<0.5?-1:1) * 2.2,
+    vy: (Math.random()*1 - 0.5),
+    w: null, h: null // se calcula tras cargar (auto-escala)
+  });
+}
+
+new p5(p=>{
+  p.setup=()=>{
+    const parent=document.getElementById('aquarium');
+    width=parent.clientWidth; height=Math.max(420,parent.clientHeight);
+    p.createCanvas(width,height).parent(parent);
+    p.frameRate(60);
+  };
+  p.windowResized=()=>{
+    const parent=document.getElementById('aquarium');
+    width=parent.clientWidth; height=Math.max(420,parent.clientHeight);
+    p.resizeCanvas(width,height);
+  };
+  p.draw=()=>{
+    p.background(12,20,40);
+    // agua suave
+    p.noStroke(); p.fill(255,255,255,10);
+    for (let i=0;i<8;i++){
+      p.ellipse((p.frameCount*0.5+i*220)%(width+220)-110,
+                (i*height/8)+20*Math.sin(p.frameCount*0.02+i), 220, 40);
+    }
+    fishes.forEach(f=>{
+      if(!f.img){
+        if(p5imgCache.has(f.url)){
+          f.img=p5imgCache.get(f.url);
+        } else {
+          p.loadImage(f.url, im=>{
+            p5imgCache.set(f.url, im); f.img=im;
+            // Auto-escala: objetivo ~25% del lado menor (con límites)
+            const target = Math.max(140, Math.min(260, Math.min(width,height)*0.25));
+            const sc = Math.min(1, target / Math.max(im.width, im.height));
+            f.w = Math.max(36, im.width * sc);
+            f.h = Math.max(36, im.height * sc);
+          });
+        }
+      }
+
+      // movimiento
+      f.x += f.vx; f.y += f.vy;
+      if(f.x < 0 || f.x > width)  f.vx *= -1;
+      if(f.y < 0 || f.y > height) f.vy *= -1;
+
+      // dibujar
+      if(f.img){
+        const w = f.w ?? 180, h = f.h ?? 120;
+        p.push(); p.translate(f.x, f.y); if(f.vx < 0) p.scale(-1,1);
+        p.imageMode(p.CENTER); p.image(f.img, 0, 0, w, h); p.pop();
+      }
+    });
+  };
+});
+</script>
+</body>
+</html>
